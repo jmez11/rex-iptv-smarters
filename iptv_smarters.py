@@ -427,6 +427,8 @@ class Addon:
         self.streams = {}  # key -> upstream m3u8 URL
         self.channels_meta = {}  # key -> channel dict (for on-play refresh)
         self.last_refresh = {}  # key -> epoch timestamp (cooldown)
+        self.guide_path = os.path.join(os.path.dirname(os.path.abspath(self.state_path)), "guides.json")
+        self.guide_cache = self._load_guides()  # key -> list of programmes (never blanked on transient EPG drops)
         self.thumb_urls = {}  # key -> list of candidate upstream logo URLs
         self.thumb_names = {}  # key -> display channel name (for text fallback poster)
         self.thumb_lock = threading.Lock()
@@ -462,6 +464,43 @@ class Addon:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(self.state, f)
         os.replace(tmp, self.state_path)
+
+    def _load_guides(self):
+        if os.path.exists(self.guide_path):
+            try:
+                with open(self.guide_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+            except Exception as e:
+                LOG.debug("could not read guide cache %s: %s", self.guide_path, e)
+        return {}
+
+    def _save_guides(self):
+        tmp = self.guide_path + ".tmp"
+        with self.state_lock:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.guide_cache, f)
+        os.replace(tmp, self.guide_path)
+
+    @staticmethod
+    def _prune_progs(progs):
+        if not progs:
+            return []
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+        kept = []
+        for p in progs:
+            end = p.get("end", "")
+            if end:
+                try:
+                    dt = datetime.fromisoformat(end)
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    if dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00") > cutoff:
+                        kept.append(p)
+                except ValueError:
+                    pass
+        return kept
 
     def number_for(self, key):
         with self.state_lock:
@@ -994,6 +1033,7 @@ class Addon:
                 progs = self.client.channel_epg_api(ch["stream_id"]) if (self.cfg.get("epg_mode") or "xmltv").lower() != "none" else []
                 with self.state_lock:
                     cached = self.state["probes"].get(str(ch["stream_id"]))
+                upgraded = False
                 # If this channel only has synthetic media_info, upgrade it with a real ffprobe once
                 if cached and cached.get("real") and cached.get("info"):
                     media_info = cached["info"]
@@ -1012,6 +1052,7 @@ class Addon:
                         if info.get("format", {}).get("format_name") == "hls" and info.get("streams"):
                             info["format"].pop("duration", None)
                             media_info = info
+                            upgraded = True
                             with self.state_lock:
                                 self.state["probes"][str(ch["stream_id"])] = {"at": time.time(), "info": info, "real": True}
                             self._save_state()
@@ -1021,6 +1062,17 @@ class Addon:
                             media_info = cached["info"] if (cached and cached.get("info")) else SYNTHETIC_HLS_INFO
                     except Exception:
                         media_info = cached["info"] if (cached and cached.get("info")) else SYNTHETIC_HLS_INFO
+
+                if progs:
+                    with self.state_lock:
+                        self.guide_cache[key] = progs
+                else:
+                    with self.state_lock:
+                        progs = self._prune_progs(self.guide_cache.get(key, []))
+                    if not upgraded:
+                        LOG.debug("on-play EPG empty for %s; keeping existing guide", ch["name"])
+                        return
+
                 item = self.build_item(ch, media_info, progs)
                 source = self.cfg["source"]
                 self.rex_request("POST", f"/rex/feed/{source}/items", {"items": [item]})
@@ -1174,6 +1226,26 @@ class Addon:
                 if ch["epg_id"] and xmltv_map.get(ch["epg_id"]):
                     guide_by_key[ch["key"]] = xmltv_map[ch["epg_id"]]
             LOG.info("matched XMLTV EPG for %d of %d channels", len(guide_by_key), len(playable))
+
+        # Preserve previously cached guide programmes when a channel temporarily drops from EPG
+        if epg_mode != "none":
+            preserved = 0
+            with self.state_lock:
+                for ch in playable:
+                    key = ch["key"]
+                    if guide_by_key.get(key):
+                        self.guide_cache[key] = guide_by_key[key]
+                    else:
+                        prev = self._prune_progs(self.guide_cache.get(key, []))
+                        if prev:
+                            self.guide_cache[key] = prev
+                            guide_by_key[key] = prev
+                            preserved += 1
+                        else:
+                            self.guide_cache.pop(key, None)
+            self._save_guides()
+            if preserved:
+                LOG.info("preserved cached EPG for %d channels missing from current feed", preserved)
 
         # 3. Build Rex snapshot items & update live redirect table
         directory = self.cfg["directory"].strip("/")

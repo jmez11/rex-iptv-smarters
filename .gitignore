@@ -1,6 +1,8 @@
 config.json
 state.json
 state.json.tmp
+guides.json
+guides.json.tmp
 thumbs/
 __pycache__/
 *.pyc
