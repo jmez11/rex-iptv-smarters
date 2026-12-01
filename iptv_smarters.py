@@ -50,6 +50,16 @@ DEFAULTS = {
     "placeholder_guide": True,  # fill 6h guide blocks with channel name when no XMLTV EPG exists
     "title_includes_now": False,  # if true, appends currently airing show to library title ("Channel — Show")
     "epg_mode": "xmltv",  # "xmltv" (1 request, matches APK), "api" (per-channel), or "none"
+    "epgshare_fallback": True,  # fill missing channel EPGs from free epgshare01.online feeds
+    "epgshare_files": [
+        "epg_ripper_US2.xml.gz",
+        "epg_ripper_US_LOCALS1.xml.gz",
+        "epg_ripper_US_SPORTS1.xml.gz",
+        "epg_ripper_CA2.xml.gz",
+        "epg_ripper_UK1.xml.gz",
+        "epg_ripper_IN1.xml.gz",
+    ],
+    "epgshare_hours": 12,
     "epg_workers": 12,
     "probe_workers": 5,
     "probe_hours": 168,
@@ -65,6 +75,7 @@ DEFAULTS = {
 }
 
 IPTV_ORG_API = "https://iptv-org.github.io/api"
+EPGSHARE01_BASE = "https://epgshare01.online/epgshare01/"
 POSTER_DARK, POSTER_LIGHT = "0x1a1a2e", "0xf2f2f2"
 POSTER_W, POSTER_H, POSTER_BOX = 600, 900, 480
 
@@ -234,49 +245,142 @@ class XtreamClient:
         url = f"{self.server_url}/xmltv.php?{q}"
         LOG.info("downloading XMLTV guide from %s/xmltv.php ...", self.server_url)
         raw = http_get_bytes(url, self.user_agent, timeout=180)
-        now = datetime.now(timezone.utc)
-        lo = (now - timedelta(hours=3)).strftime("%Y%m%d%H%M%S")
-        hi = (now + timedelta(days=7)).strftime("%Y%m%d%H%M%S")
-        found = {cid: [] for cid in wanted_epg_ids}
-        for _, el in ET.iterparse(io.BytesIO(raw)):
-            if el.tag != "programme":
-                continue
+        return parse_xmltv_bytes(raw, wanted_epg_ids)
+
+
+def parse_xmltv_bytes(raw, wanted_ids):
+    """Parse XMLTV bytes and return {channel_id: [programmes]} for wanted_ids."""
+    if not wanted_ids:
+        return {}
+    now = datetime.now(timezone.utc)
+    lo = (now - timedelta(hours=3)).strftime("%Y%m%d%H%M%S")
+    hi = (now + timedelta(days=7)).strftime("%Y%m%d%H%M%S")
+    found = {cid: [] for cid in wanted_ids}
+    for _, el in ET.iterparse(io.BytesIO(raw)):
+        if el.tag == "programme":
             start, stop, ch = el.get("start", ""), el.get("stop", ""), el.get("channel")
             if ch in found and start and stop and stop[:14] > lo and start[:14] < hi:
                 try:
                     start_iso = xmltv_time_to_iso(start)
                     end_iso = xmltv_time_to_iso(stop)
-                    if datetime.fromisoformat(end_iso) <= datetime.fromisoformat(start_iso):
-                        el.clear()
-                        continue
+                    if datetime.fromisoformat(end_iso) > datetime.fromisoformat(start_iso):
+                        p = {
+                            "start": start_iso,
+                            "end": end_iso,
+                            "title": el.findtext("title") or "?",
+                            "summary": el.findtext("desc"),
+                            "categories": [c.text for c in el.findall("category") if c.text],
+                        }
+                        ns = el.findtext("episode-num[@system='xmltv_ns']")
+                        m = re.match(r"\s*(\d+)?\s*\.\s*(\d+)", ns or "")
+                        if m and m.group(2):
+                            p.update(
+                                type="episode",
+                                show=p["title"],
+                                title=el.findtext("sub-title") or p["title"],
+                                season=int(m.group(1) or 0) + 1,
+                                episode=int(m.group(2)) + 1,
+                            )
+                        if el.find("previously-shown") is not None:
+                            p["previously_shown"] = True
+                        icon = el.find("icon")
+                        if icon is not None and (icon.get("src") or "").startswith("http"):
+                            p["thumb"] = icon.get("src")
+                        found[ch].append({k: v for k, v in p.items() if v not in (None, [])})
                 except ValueError:
-                    el.clear()
-                    continue
-                p = {
-                    "start": start_iso,
-                    "end": end_iso,
-                    "title": el.findtext("title") or "?",
-                    "summary": el.findtext("desc"),
-                    "categories": [c.text for c in el.findall("category") if c.text],
-                }
-                ns = el.findtext("episode-num[@system='xmltv_ns']")
-                m = re.match(r"\s*(\d+)?\s*\.\s*(\d+)", ns or "")
-                if m and m.group(2):
-                    p.update(
-                        type="episode",
-                        show=p["title"],
-                        title=el.findtext("sub-title") or p["title"],
-                        season=int(m.group(1) or 0) + 1,
-                        episode=int(m.group(2)) + 1,
-                    )
-                if el.find("previously-shown") is not None:
-                    p["previously_shown"] = True
-                icon = el.find("icon")
-                if icon is not None and (icon.get("src") or "").startswith("http"):
-                    p["thumb"] = icon.get("src")
-                found[ch].append({k: v for k, v in p.items() if v not in (None, [])})
+                    pass
             el.clear()
-        return found
+        elif el.tag == "channel":
+            el.clear()
+    return found
+
+
+def epgshare01_guides(missing_channels, cache_dir, files, max_age_hours=12):
+    """Fill EPG for channels missing from provider XMLTV using cached epgshare01 feeds."""
+    if not missing_channels or not files:
+        return {}
+    os.makedirs(cache_dir, exist_ok=True)
+    max_age = float(max_age_hours) * 3600
+
+    # Candidate normalized lookup keys per channel key
+    cand_keys = {}
+    for ch in missing_channels:
+        keys = []
+        n = normalize_channel_name(ch["name"])
+        if n:
+            keys.append(n)
+        epg_id = (ch.get("epg_id") or "").strip()
+        if epg_id:
+            base_id = re.sub(r"\.[A-Za-z0-9]+$", "", epg_id)
+            nb = normalize_channel_name(base_id)
+            if nb and nb not in keys:
+                keys.append(nb)
+        if keys:
+            cand_keys[ch["key"]] = keys
+
+    result = {}
+    remaining = set(cand_keys.keys())
+
+    for fname in files:
+        if not remaining:
+            break
+        local_gz = os.path.join(cache_dir, fname)
+        if not os.path.exists(local_gz) or os.path.getmtime(local_gz) < time.time() - max_age:
+            try:
+                LOG.info("downloading epgshare01 guide %s ...", fname)
+                req = urllib.request.Request(EPGSHARE01_BASE + fname, headers={"User-Agent": "rex-iptv-smarters/1.0"})
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    data = r.read()
+                tmp = local_gz + ".tmp"
+                with open(tmp, "wb") as f:
+                    f.write(data)
+                os.replace(tmp, local_gz)
+            except Exception as e:
+                LOG.warning("epgshare01 download failed for %s: %s", fname, e)
+                if not os.path.exists(local_gz):
+                    continue
+        try:
+            with open(local_gz, "rb") as f:
+                raw = gzip.decompress(f.read())
+        except Exception as e:
+            LOG.warning("epgshare01 read failed for %s: %s", fname, e)
+            continue
+
+        # Index <channel> elements by normalized display-name and ID stem
+        by_norm = {}
+        for _, el in ET.iterparse(io.BytesIO(raw)):
+            if el.tag == "channel":
+                cid = el.get("id")
+                if cid:
+                    for dn in el.findall("display-name"):
+                        k = normalize_channel_name(dn.text or "")
+                        if k and k not in by_norm:
+                            by_norm[k] = cid
+                    stem = re.sub(r"\.[A-Za-z0-9]+$", "", cid)
+                    ks = normalize_channel_name(stem)
+                    if ks and ks not in by_norm:
+                        by_norm[ks] = cid
+                el.clear()
+            elif el.tag == "programme":
+                el.clear()
+
+        matched_cids = {}
+        for ch_key in list(remaining):
+            for k in cand_keys[ch_key]:
+                if k in by_norm:
+                    matched_cids[ch_key] = by_norm[k]
+                    break
+        if not matched_cids:
+            continue
+
+        parsed = parse_xmltv_bytes(raw, set(matched_cids.values()))
+        for ch_key, cid in matched_cids.items():
+            progs = parsed.get(cid)
+            if progs:
+                result[ch_key] = progs
+                remaining.discard(ch_key)
+
+    return result
 
 
 def decode_b64(val):
@@ -1226,6 +1330,21 @@ class Addon:
                 if ch["epg_id"] and xmltv_map.get(ch["epg_id"]):
                     guide_by_key[ch["key"]] = xmltv_map[ch["epg_id"]]
             LOG.info("matched XMLTV EPG for %d of %d channels", len(guide_by_key), len(playable))
+
+        # Fallback to free epgshare01 feeds for any non-event channel missing from provider EPG
+        if epg_mode != "none" and self.cfg.get("epgshare_fallback", True):
+            missing = [ch for ch in playable if not guide_by_key.get(ch["key"]) and not ch.get("is_event")]
+            if missing:
+                epg_cache_dir = os.path.join(os.path.dirname(os.path.abspath(self.state_path)), "epg_cache")
+                fb = epgshare01_guides(
+                    missing,
+                    epg_cache_dir,
+                    self.cfg.get("epgshare_files") or [],
+                    self.cfg.get("epgshare_hours", 12),
+                )
+                guide_by_key.update(fb)
+                if fb:
+                    LOG.info("filled %d missing channels from epgshare01", len(fb))
 
         # Preserve previously cached guide programmes when a channel temporarily drops from EPG
         if epg_mode != "none":

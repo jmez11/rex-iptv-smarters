@@ -12,6 +12,8 @@ A [rex](https://notes.debridmediamanager.com/rex/) Live TV & library addon for *
   - **On-play real `ffprobe` upgrade:** Automatically probes a channel's real codec (e.g., HEVC vs H.264) on first playback and saves it to `state.json` so `rex` handles every codec properly without slow upfront `ffprobe` scans.
 - **EPG & Live TV Guide:**
   - `epg_mode: "xmltv"` fetches the full multi-day guide in 1 request (`xmltv.php`), skipping malformed entries where `end <= start`.
+  - Automatic free **[epgshare01](https://epgshare01.online/epgshare01/)** fallback (`epgshare_fallback: true`, cached 12h in `/data/epg_cache/`) fills missing channels by name when provider XMLTV has gaps.
+  - Preserves previously cached guide programmes in `guides.json` so channels are never blanked by transient EPG drops.
   - Populates each library item's **Now / Next** summary (and optionally title via `title_includes_now: true`), refreshed on sync and on playback.
   - Generates 6-hour placeholder guide blocks (`placeholder_guide: true`) for channels without XMLTV data (24/7 and event channels).
 - **2:3 Framed Posters + `iptv-org` Fallback:**

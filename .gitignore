@@ -3,6 +3,7 @@ state.json
 state.json.tmp
 guides.json
 guides.json.tmp
+epg_cache/
 thumbs/
 __pycache__/
 *.pyc
