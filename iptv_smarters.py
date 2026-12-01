@@ -539,6 +539,7 @@ class Addon:
         self.iptv_org = {}
         self.active_playlists = {}  # key -> (resolved_lb_url, timestamp)
         self.playlist_403_until = {}  # key -> epoch timestamp to back off after 403
+        self.ts_fail_until = {}  # key -> epoch timestamp for fast fail backoff
         self.seg_map = OrderedDict()  # seg_id -> upstream_seg_url (bounded LRU)
         self.proxy_lock = threading.Lock()
         self.ts_relays = {}  # key -> {"proc": Popen, "dir": path, "last_access": float, "lock": Lock}
@@ -959,9 +960,23 @@ class Addon:
             shutil.rmtree(d, ignore_errors=True)
         LOG.info("stopped TS relay for %s", key)
 
+    def _mark_dead_on_play(self, key, stream_id):
+        """Mark a non-event 24/7 channel dead in state.json after a playback failure so it clears on next sync."""
+        ch = self.channels_meta.get(key)
+        if ch and ch.get("is_event"):
+            return
+        with self.state_lock:
+            self.state["probes"][str(stream_id)] = {"at": time.time(), "dead": True}
+        try:
+            self._save_state()
+        except Exception:
+            pass
+
     def fetch_ts_hls_playlist(self, key, stream_id):
         """Stream continuous .ts (like APK) through local ffmpeg -c copy into live HLS segments."""
         with self.proxy_lock:
+            if time.time() < self.ts_fail_until.get(key, 0):
+                return None
             rel = self.ts_relays.get(key)
             if rel is None:
                 rel = {"proc": None, "dir": os.path.join(self.ts_root, key), "last_access": time.time(), "lock": threading.Lock()}
@@ -981,8 +996,8 @@ class Addon:
                     self.cfg["ffmpeg"],
                     "-hide_banner", "-loglevel", "error",
                     "-user_agent", self.cfg["user_agent"],
-                    "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "3",
-                    "-rw_timeout", "15000000",
+                    "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2",
+                    "-rw_timeout", "8000000",
                     "-i", ts_url,
                     "-map", "0:v:0?", "-map", "0:a:0?",
                     "-c", "copy",
@@ -996,8 +1011,8 @@ class Addon:
                 LOG.info("starting TS->HLS relay for %s (%s)", key, ts_url)
                 rel["proc"] = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
-            # Wait up to 14s for ffmpeg to produce at least 1 segment in index.m3u8
-            deadline = time.time() + 14
+            # Wait up to 9s for ffmpeg to produce at least 1 segment in index.m3u8
+            deadline = time.time() + 9
             while time.time() < deadline:
                 if rel["proc"].poll() is not None:
                     err = ""
@@ -1006,6 +1021,9 @@ class Addon:
                     except Exception:
                         pass
                     LOG.warning("TS->HLS relay exited early for %s: %s", key, err)
+                    with self.proxy_lock:
+                        self.ts_fail_until[key] = time.time() + 30
+                    self._mark_dead_on_play(key, stream_id)
                     return None
                 if os.path.exists(playlist_path):
                     try:
@@ -1024,7 +1042,12 @@ class Addon:
                     except OSError:
                         pass
                 time.sleep(0.25)
-            LOG.warning("timed out waiting for first HLS segment on %s", key)
+            LOG.warning("timed out waiting for first HLS segment on %s; backing off 30s", key)
+            with self.proxy_lock:
+                self.ts_fail_until[key] = time.time() + 30
+                self.ts_relays.pop(key, None)
+            self._stop_relay(key, rel)
+            self._mark_dead_on_play(key, stream_id)
             return None
 
     def get_ts_hls_segment(self, key, seg_name):
